@@ -128,12 +128,39 @@ impl BlockchainBackend for ElectrumClient {
             .map(|t| bitcoin::Txid::from_raw_hash(t.to_raw_hash()))
             .collect();
 
-        let mut result = vec![];
-        for tx in self.client.batch_transaction_get_raw(&txids)? {
-            let tx: Transaction = elements::encode::deserialize(&tx)?;
-            result.push(tx);
+        match self.client.batch_transaction_get_raw(&txids) {
+            Ok(raw_txs) => {
+                let mut result = vec![];
+                for tx in raw_txs {
+                    let tx: Transaction = elements::encode::deserialize(&tx)?;
+                    result.push(tx);
+                }
+                Ok(result)
+            }
+            Err(electrum_client::Error::Protocol(_)) => {
+                log::warn!("batch_transaction_get_raw protocol error, falling back to individual fetches");
+                let mut result = vec![];
+                for txid in &txids {
+                    match self.client.transaction_get_raw(txid) {
+                        Ok(raw_tx) => {
+                            let tx: Transaction = elements::encode::deserialize(&raw_tx)?;
+                            result.push(tx);
+                        }
+                        Err(e) => {
+                            log::warn!("skipping missing transaction {}: {}", txid, e);
+                        }
+                    }
+                }
+                if result.is_empty() && !txids.is_empty() {
+                    log::warn!(
+                        "all {} transactions failed in individual fallback, scan will retry next cycle",
+                        txids.len()
+                    );
+                }
+                Ok(result)
+            }
+            Err(e) => Err(e.into()),
         }
-        Ok(result)
     }
 
     fn get_headers(
